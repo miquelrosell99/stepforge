@@ -19,10 +19,12 @@ matches the CAD model.
   consistent-outward, so imports never render black. Zero-area
   degenerate triangles from tessellation welding are dropped
   automatically.
-- **Cosmetic thread cleanup** — PTC Creo cosmetic-thread shells
-  (floating all-cylinder face groups) are detected and removed before
-  tessellation, revealing the real thread geometry underneath
-  (toggleable, on by default).
+- **Cosmetic feature cleanup** — PTC Creo cosmetic threads (floating
+  all-cylinder face groups) and cosmetic full-torus "rounds" (closed
+  360° donuts sunk into edges) are detected and removed before
+  tessellation, revealing the real geometry underneath; duplicated
+  partial fillets are deduplicated keeping one copy (toggleable,
+  on by default).
 - **Automatic unit conversion** (mm/cm/µm/inch → metres).
 - **CAD colors** to viewport color and optionally shared materials.
 - **Rule-based PBR materials** — ordered rules match part name (regex) or

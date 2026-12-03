@@ -146,6 +146,21 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
         if GeomAbs_Cylinder in types and all(t in allowed for t in types):
             drop.update(comp)
 
+    # detector 1b: cosmetic FULL tori (Creo cosmetic rounds): a toroidal
+    # face whose cross-section V-span is ~360 deg is a closed donut sunk
+    # into an edge — visualization artifact, never functional geometry
+    # (dep0c0039 top edge, 2026-12-03). Partial tori (real fillets) stay.
+    from OCP.GeomAbs import GeomAbs_Torus
+    from OCP.BRepTools import BRepTools
+    for i, f in enumerate(faces):
+        if i in drop:
+            continue
+        if BRepAdaptor_Surface(f, True).GetType() == GeomAbs_Torus:
+            _u0, _u1, vmin, vmax = BRepTools.UVBounds_s(f)
+            import math as _m2
+            if (vmax - vmin) >= _m2.radians(350):
+                drop.add(i)
+
     # detector 2: duplicate coaxial co-radial cylinder clusters (angular AND
     # axial overlap — legit splits/bands tile, they never overlap). NOTE:
     # fragmented banded cylinders are NOT dropped: real turned-thread roots
@@ -183,6 +198,35 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
         if len(cl) >= 2:
             for a in cl:
                 drop.add(cyls[a][0])
+
+    # detector 3: duplicated partial tori (same surface, overlapping UV) —
+    # keep ONE copy (unlike cylinders, a partial torus can be the only
+    # carrier of a real fillet, so drop-all would open a hole)
+    tori = []
+    for i, f in enumerate(faces):
+        if i in drop:
+            continue
+        if BRepAdaptor_Surface(f, True).GetType() == GeomAbs_Torus:
+            tor = BRepAdaptor_Surface(f, True).Torus()
+            ax = tor.Axis()
+            loc = ax.Location()
+            d = ax.Direction()
+            u0, u1, v0, v1 = BRepTools.UVBounds_s(f)
+            tori.append((i, (round(tor.MajorRadius(), 3), round(tor.MinorRadius(), 3),
+                             round(d.X(), 3), round(d.Y(), 3), round(d.Z(), 3),
+                             round(loc.X(), 2), round(loc.Y(), 2), round(loc.Z(), 2)),
+                         (u0, u1, v0, v1)))
+    seen_t = {}
+    for i, key, (u0, u1, v0, v1) in tori:
+        dup_of = None
+        for j, (k2, (a0, a1, b0, b1)) in seen_t.items():
+            if k2 == key and _overlap(u0, u1, a0, a1) and _overlap(v0, v1, b0, b1):
+                dup_of = j
+                break
+        if dup_of is None:
+            seen_t[i] = (key, (u0, u1, v0, v1))
+        else:
+            drop.add(i)
 
     if not drop:
         return sewn, 0
