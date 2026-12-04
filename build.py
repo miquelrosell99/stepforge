@@ -146,21 +146,6 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
         if GeomAbs_Cylinder in types and all(t in allowed for t in types):
             drop.update(comp)
 
-    # detector 1b: cosmetic FULL tori (Creo cosmetic rounds): a toroidal
-    # face whose cross-section V-span is ~360 deg is a closed donut sunk
-    # into an edge — visualization artifact, never functional geometry
-    # (dep0c0039 top edge, 2026-12-03). Partial tori (real fillets) stay.
-    from OCP.GeomAbs import GeomAbs_Torus
-    from OCP.BRepTools import BRepTools
-    for i, f in enumerate(faces):
-        if i in drop:
-            continue
-        if BRepAdaptor_Surface(f, True).GetType() == GeomAbs_Torus:
-            _u0, _u1, vmin, vmax = BRepTools.UVBounds_s(f)
-            import math as _m2
-            if (vmax - vmin) >= _m2.radians(350):
-                drop.add(i)
-
     # detector 2: duplicate coaxial co-radial cylinder clusters (angular AND
     # axial overlap — legit splits/bands tile, they never overlap). NOTE:
     # fragmented banded cylinders are NOT dropped: real turned-thread roots
@@ -199,9 +184,11 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
             for a in cl:
                 drop.add(cyls[a][0])
 
-    # detector 3: duplicated partial tori (same surface, overlapping UV) —
-    # keep ONE copy (unlike cylinders, a partial torus can be the only
-    # carrier of a real fillet, so drop-all would open a hole)
+    # detector 3: duplicated tori (same surface, overlapping UV) — keep
+    # ONE copy (a torus can be the only carrier of a real round edge, so
+    # drop-all would open a hole; full-V copies get clipped at mesh time)
+    from OCP.GeomAbs import GeomAbs_Torus
+    from OCP.BRepTools import BRepTools
     tori = []
     for i, f in enumerate(faces):
         if i in drop:
@@ -289,6 +276,83 @@ def face_node_normals(face, tri):
     return fn, from_cad
 
 
+def full_torus_exposed_span(face, shape):
+    """Creo exports round edges as FULL 360x360 deg torus faces; only one
+    quarter is the visible fillet, the rest is buried in the material and
+    renders as a bulge. Returns (q_mid_deg, half_span_deg) of the EXPOSED
+    quarter in the face's absolute V frame (mod 360), or None when the
+    face is not a full-V torus. Exposure test: rays along the surface
+    normal from the quarter's midpoint ring — the exposed quarter sees
+    open space, buried quarters immediately hit the part."""
+    import math
+    from OCP.GeomAbs import GeomAbs_Torus
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepTools import BRepTools
+    from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+    from OCP.gp import gp_Pnt, gp_Dir, gp_Lin
+    ad = BRepAdaptor_Surface(face, True)
+    if ad.GetType() != GeomAbs_Torus:
+        return None
+    u0, u1, v0, v1 = BRepTools.UVBounds_s(face)
+    if (v1 - v0) < math.radians(350):
+        return None
+    tor = ad.Torus()
+    R, r = tor.MajorRadius(), tor.MinorRadius()
+    ax3 = tor.Position()
+    L, X, Y, Z = ax3.Location(), ax3.XDirection(), ax3.YDirection(), ax3.Direction()
+
+    def pt_nrm(u, vdeg):
+        v = math.radians(vdeg)
+        cu, su = math.cos(u), math.sin(u)
+        cv, sv = math.cos(v), math.sin(v)
+        rx = cu * X.X() + su * Y.X()
+        ry = cu * X.Y() + su * Y.Y()
+        rz = cu * X.Z() + su * Y.Z()
+        px = L.X() + (R + r * cv) * rx + r * sv * Z.X()
+        py = L.Y() + (R + r * cv) * ry + r * sv * Z.Y()
+        pz = L.Z() + (R + r * cv) * rz + r * sv * Z.Z()
+        return (px, py, pz), (cv * rx + sv * Z.X(), cv * ry + sv * Z.Y(), cv * rz + sv * Z.Z())
+
+    inter = IntCurvesFace_ShapeIntersector()
+    inter.Load(shape, 1e-7)
+
+    def quarter_exposed(vdeg):
+        open_rays = 0
+        for k in range(8):
+            u = u0 + (u1 - u0) * (k + 0.5) / 8.0
+            (px, py, pz), (nx, ny, nz) = pt_nrm(u, vdeg)
+            p0 = gp_Pnt(px + nx * 1e-4, py + ny * 1e-4, pz + nz * 1e-4)
+            ray = gp_Lin(p0, gp_Dir(nx, ny, nz))
+            inter.Perform(ray, 1e-3, 2.0 * r)
+            if inter.NbPnt() == 0:
+                open_rays += 1
+        return open_rays >= 5
+
+    for q in (45.0, 135.0, 225.0, 315.0):
+        if quarter_exposed(q):
+            return q, 47.0  # 45 deg quarter half-width + 2 deg margin
+    return 0.0, 47.0  # fallback: outer equator quarter
+
+
+def tri_in_v_span(face, tri, t_idx, span):
+    """True if triangle t_idx (1-based) of the tessellation sits inside the
+    exposed V quarter. span = (q_mid_deg, half_span_deg)."""
+    import math
+    try:
+        a, b, c = tri.Triangle(t_idx).Get()
+    except TypeError:
+        t = tri.Triangle(t_idx)
+        a, b, c = t.Get1(), t.Get2(), t.Get3()
+    vs = []
+    for idx in (a, b, c):
+        uv = tri.UVNode(idx)
+        vs.append(uv.Y())
+    mean_v = math.degrees(sum(vs) / 3.0) % 360.0
+    d = abs(mean_v - span[0]) % 360.0
+    d = min(d, 360.0 - d)
+    return d <= span[1]
+
+
 def _mesh_from_shape(name, shape, scale, smooth=False):
     """Tessellation -> (mesh, content signature) in metres, or (None, None).
 
@@ -333,7 +397,12 @@ def _mesh_from_shape(name, shape, scale, smooth=False):
                 if d is not None:
                     d = d.Transformed(trsf)  # rotate with the face location
                 nn.append(d)
+            vspan = full_torus_exposed_span(face, shape)
             for i in range(1, tri.NbTriangles() + 1):
+                if vspan is not None and tri.HasUVNodes() and \
+                        not tri_in_v_span(face, tri, i, vspan):
+                    stats["clipped_torus_tris"] = stats.get("clipped_torus_tris", 0) + 1
+                    continue
                 t = tri.Triangle(i)
                 try:
                     a, b, c = t.Get()
