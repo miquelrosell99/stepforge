@@ -121,7 +121,8 @@ def _cell_near(cells, c):
     return False
 
 
-def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
+def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12,
+                                 detectors=(1, 2, 3)):
     """Drop PTC Creo cosmetic-thread geometry. Detectors:
 
     1) Detached shells: after sewing (BRepBuilderAPI_Sewing, `tol` in file
@@ -190,7 +191,7 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
     largest = max(comps.values(), key=len)
     allowed = (GeomAbs_Cylinder, GeomAbs_Plane)
     drop = set()
-    for comp in comps.values():
+    for comp in (comps.values() if 1 in detectors else []):
         if comp is largest or len(comp) > max_faces:
             continue
         types = [BRepAdaptor_Surface(faces[i], True).GetType() for i in comp]
@@ -230,10 +231,11 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
     clusters = {}
     for a in range(n):
         clusters.setdefault(dfind(a), []).append(a)
-    for cl in clusters.values():
-        if len(cl) >= 2:
-            for a in cl:
-                drop.add(cyls[a][0])
+    if 2 in detectors:
+        for cl in clusters.values():
+            if len(cl) >= 2:
+                for a in cl:
+                    drop.add(cyls[a][0])
 
     # detector 3: redundant tori. Key identity (radii, axis, frame X, centre)
     # is NOT enough: Creo also exports COMPLEMENTARY interlocking torus faces
@@ -262,7 +264,7 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
     by_key = {}
     for i, f, key in tori:
         by_key.setdefault(key, []).append((i, f))
-    for key, group in by_key.items():
+    for key, group in (by_key.items() if 3 in detectors else []):
         if len(group) < 2:
             continue
         kept = {i: _rendered_tri_cells(f, sewn) for i, f in group}
@@ -463,6 +465,249 @@ def torus_snap_fn(face, span):
     return snap
 
 
+class _SphereClip(object):
+    """Mesh-time clip for a cosmetic FULL sphere whose real cap lives in
+    partial sibling faces (same R, centre) — Creo apex balls (dea0c4009).
+    Keeps only the wedge the siblings do not cover: triangles with
+    mean-v <= vmax (the siblings' max latitude) and outside every sibling
+    UV rect. Nodes past the edges snap onto the exact latitude circles so
+    the patch meets the sibling caps without gaps. Buried/groove zones
+    (v > vmax) drop out — no exposure raycast needed."""
+
+    def __init__(self, R, C, X, Y, Z, rects, vmax):
+        self.R = R
+        self.C = C
+        self.X, self.Y, self.Z = X, Y, Z
+        self.rects = rects          # (u0, u1, v0, v1) in the full face's frame
+        self.vmax = vmax
+        import math
+        self._2pi = 2.0 * math.pi
+
+    def circle_pt(self, u, v):
+        import math
+        from OCP.gp import gp_Pnt
+        cu, su = math.cos(u), math.sin(u)
+        cv, sv = math.cos(v), math.sin(v)
+        X, Y, Z, C, R = self.X, self.Y, self.Z, self.C, self.R
+        rx = cu * X.X() + su * Y.X()
+        ry = cu * X.Y() + su * Y.Y()
+        rz = cu * X.Z() + su * Y.Z()
+        return gp_Pnt(C[0] + (R * cv) * rx + R * sv * Z.X(),
+                      C[1] + (R * cv) * ry + R * sv * Z.Y(),
+                      C[2] + (R * cv) * rz + R * sv * Z.Z())
+
+    def in_rects(self, mu, mv):
+        for (u0, u1, v0, v1) in self.rects:
+            du = (mu - u0) % self._2pi
+            if du <= (u1 - u0) and (v0 - 1e-9) <= mv <= (v1 + 1e-9):
+                return True
+        return False
+
+    def radial(self, u, v):
+        import math
+        cu, su = math.cos(u), math.sin(u)
+        cv, sv = math.cos(v), math.sin(v)
+        X, Y, Z = self.X, self.Y, self.Z
+        return (cv * (cu * X.X() + su * Y.X()) + sv * Z.X(),
+                cv * (cu * X.Y() + su * Y.Y()) + sv * Z.Y(),
+                cv * (cu * X.Z() + su * Y.Z()) + sv * Z.Z())
+
+    def patch(self, scale, exposure_shape=None, nu_full=64, dv=0.05):
+        """Synthetic exact grid for the uncovered wedge region (the gap
+        between the partial caps' rims and vmax): bands between sibling
+        v1 edges, u-intervals complementary to the active rects per band,
+        boundary nodes exactly on the rect edges. When exposure_shape is
+        given (the part WITHOUT the cosmetic sphere), patch triangles
+        whose outward ray hits the body within 0.25·R are dropped — the
+        rect approximation over-covers where the real trim curves dip,
+        and unfiltered triangles poke through the body as a thin fin
+        (dea0c4009 apex, 2026-12-04). Returns (verts, faces, lnorms)."""
+        import math
+        v_edges = sorted({r[3] for r in self.rects})
+        edges = v_edges + [self.vmax]
+        bands = []
+        for k in range(len(edges) - 1):
+            va, vb = edges[k], edges[k + 1]
+            if vb - va < 1e-6:
+                continue
+            mid = (va + vb) / 2.0
+            active = [(r[0], r[1]) for r in self.rects
+                      if r[2] - 1e-9 <= mid <= r[3] + 1e-9]
+            if not active:
+                # above every sibling cap: dropped zone, NOT a wedge —
+                # treating it as gap produces a paper-thin full ring fin
+                continue
+            intervals = []
+            for (u0, u1) in active:
+                span = u1 - u0
+                start = u0 % self._2pi
+                if self._2pi - start < 1e-9:
+                    start = 0.0  # -1e-16 % 2pi wraps to ~2pi, not 0
+                end = start + span
+                if end <= self._2pi + 1e-9:
+                    intervals.append((start, min(end, self._2pi)))
+                else:
+                    intervals.append((start, self._2pi))
+                    intervals.append((0.0, end - self._2pi))
+            points = sorted({0.0, self._2pi} |
+                            {x for iv in intervals for x in iv})
+            for a, b in zip(points, points[1:]):
+                mu = (a + b) / 2.0
+                if b - a < 1e-6:
+                    continue
+                if any(iv0 - 1e-9 <= mu <= iv1 + 1e-9
+                       for iv0, iv1 in intervals):
+                    continue
+                bands.append((va, vb, a, b))
+        verts, faces, vrad = [], [], []
+        for (va, vb, ua, ub) in bands:
+            nu = max(2, int(round(nu_full * (ub - ua) / self._2pi)))
+            nv = max(1, int(round((vb - va) / dv)))
+            base = len(verts)
+            for j in range(nv + 1):
+                v = va + (vb - va) * j / nv
+                for i in range(nu + 1):
+                    u = ua + (ub - ua) * i / nu
+                    p = self.circle_pt(u, v)
+                    verts.append((p.X() * scale, p.Y() * scale,
+                                  p.Z() * scale))
+                    vrad.append(self.radial(u, v))
+            for j in range(nv):
+                for i in range(nu):
+                    a = base + j * (nu + 1) + i
+                    b = a + 1
+                    c = a + (nu + 1)
+                    d = c + 1
+                    faces.append((a, c, b))
+                    faces.append((b, c, d))
+        if faces and exposure_shape is not None:
+            from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+            from OCP.gp import gp_Pnt, gp_Dir, gp_Lin
+            inter = IntCurvesFace_ShapeIntersector()
+            inter.Load(exposure_shape, 1e-7)
+            probe = 0.25 * self.R * scale
+            off = 1e-4 * scale
+            kept = []
+            for f in faces:
+                cx = sum(verts[i][0] for i in f) / 3.0
+                cy = sum(verts[i][1] for i in f) / 3.0
+                cz = sum(verts[i][2] for i in f) / 3.0
+                nx = sum(vrad[i][0] for i in f)
+                ny = sum(vrad[i][1] for i in f)
+                nz = sum(vrad[i][2] for i in f)
+                nl = (nx * nx + ny * ny + nz * nz) ** 0.5 or 1.0
+                nx, ny, nz = nx / nl, ny / nl, nz / nl
+                ray = gp_Lin(gp_Pnt(cx + nx * off, cy + ny * off, cz + nz * off),
+                             gp_Dir(nx, ny, nz))
+                inter.Perform(ray, 1e-6, probe)
+                if inter.NbPnt() == 0:
+                    kept.append(f)
+            faces = kept
+        if faces:
+            # outward winding check on the first triangle
+            (a, b, c) = faces[0]
+            pa, pb, pc = verts[a], verts[b], verts[c]
+            ab = (pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2])
+            ac = (pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2])
+            n = (ab[1] * ac[2] - ab[2] * ac[1],
+                 ab[2] * ac[0] - ab[0] * ac[2],
+                 ab[0] * ac[1] - ab[1] * ac[0])
+            r = vrad[a]
+            if (n[0] * r[0] + n[1] * r[1] + n[2] * r[2]) < 0:
+                faces = [(f[0], f[2], f[1]) for f in faces]
+        # per-corner CAD normals (radial), aligned with the final faces
+        lnorms = []
+        for f in faces:
+            for vi in f:
+                lnorms.append(vrad[vi])
+        return verts, faces, lnorms
+
+
+def sphere_cosmetic_clips(shape):
+    """(per-face clip list, exposure_shape). The clip list follows
+    explorer order (None for non-sphere / unclipped faces) with a
+    _SphereClip for full-latitude sphere faces that have partial sphere
+    siblings with the same (R, centre) — the cosmetic ball pattern.
+    Partial caps and standalone spheres are left alone. exposure_shape
+    is a compound of every face EXCEPT the clipped spheres (for the
+    patch exposure raycast), or None when nothing is clipped."""
+    import math
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopoDS import TopoDS
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Sphere
+    from OCP.BRepTools import BRepTools
+    infos = []
+    face_objs = []
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        f = TopoDS.Face_s(exp.Current())
+        exp.Next()
+        face_objs.append(f)
+        ad = BRepAdaptor_Surface(f, True)
+        if ad.GetType() != GeomAbs_Sphere:
+            infos.append(None)
+            continue
+        sp = ad.Sphere()
+        c = sp.Location()
+        ax3 = sp.Position()
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(f)
+        full = (u1 - u0) >= math.radians(350) and \
+               (v1 - v0) >= math.radians(170)
+        infos.append({
+            "key": (round(sp.Radius(), 3), round(c.X(), 2),
+                    round(c.Y(), 2), round(c.Z(), 2)),
+            "R": sp.Radius(), "C": (c.X(), c.Y(), c.Z()),
+            "X": ax3.XDirection(), "Z": ax3.Direction(),
+            "uv": (u0, u1, v0, v1), "full": full})
+    groups = {}
+    for idx, info in enumerate(infos):
+        if info:
+            groups.setdefault(info["key"], []).append(idx)
+    out = [None] * len(infos)
+    for key, idxs in groups.items():
+        fulls = [i for i in idxs if infos[i]["full"]]
+        parts = [i for i in idxs if not infos[i]["full"]]
+        if not fulls or not parts:
+            continue
+        for i in fulls:
+            fi = infos[i]
+            rects = []
+            ok = True
+            for j in parts:
+                fj = infos[j]
+                zdot = (fi["Z"].X() * fj["Z"].X() + fi["Z"].Y() * fj["Z"].Y()
+                        + fi["Z"].Z() * fj["Z"].Z())
+                if zdot < 0.9:
+                    ok = False  # non-parallel frames: skip (ball stays)
+                    break
+                xd = fj["X"]
+                cr = fi["Z"].X() * (fi["X"].Y() * xd.Z() - fi["X"].Z() * xd.Y()) \
+                    + fi["Z"].Y() * (fi["X"].Z() * xd.X() - fi["X"].X() * xd.Z()) \
+                    + fi["Z"].Z() * (fi["X"].X() * xd.Y() - fi["X"].Y() * xd.X())
+                dt = fi["X"].X() * xd.X() + fi["X"].Y() * xd.Y() + fi["X"].Z() * xd.Z()
+                off = math.atan2(cr, dt)
+                u0, u1, v0, v1 = fj["uv"]
+                rects.append((u0 + off, u1 + off, v0, v1))
+            if not ok:
+                continue
+            vmax = max(r[3] for r in rects)
+            Y = fi["Z"].Crossed(fi["X"])
+            out[i] = _SphereClip(fi["R"], fi["C"], fi["X"], Y, fi["Z"],
+                                 rects, vmax)
+    exposure = None
+    if any(c is not None for c in out):
+        from OCP.BRep import BRep_Builder
+        from OCP.TopoDS import TopoDS_Compound
+        exposure = TopoDS_Compound()
+        BRep_Builder().MakeCompound(exposure)
+        for idx, f in enumerate(face_objs):
+            if out[idx] is None:
+                BRep_Builder().Add(exposure, f)
+    return out, exposure
+
+
 def tri_in_v_span(face, tri, t_idx, span):
     """True if triangle t_idx (1-based) of the tessellation sits inside the
     exposed V quarter. span = (q_mid_deg, half_span_deg)."""
@@ -620,9 +865,21 @@ def _shape_arrays(shape, scale, smooth=False, seal=True, torus_clip=True):
     lnorms = []
     stats = {"cad_normal_faces": 0, "avg_normal_faces": 0, "degenerate_faces": 0}
     h = hashlib.sha1()
+    sphere_clips, exposure_shape = sphere_cosmetic_clips(shape) \
+        if torus_clip else (None, None)
+    face_idx = 0
     exp = TopExp_Explorer(shape, TopAbs_FACE)
     while exp.More():
         face = TopoDS.Face_s(exp.Current())
+        sclip = sphere_clips[face_idx] if sphere_clips else None
+        face_idx += 1
+        if sclip is not None:
+            # cosmetic full sphere: replaced by an exact synthetic patch
+            # for the uncovered wedge (appended after the loop)
+            stats["clipped_sphere_faces"] = \
+                stats.get("clipped_sphere_faces", 0) + 1
+            exp.Next()
+            continue
         loc = TopLoc_Location()
         tri = BRep_Tool.Triangulation_s(face, loc)
         if tri is not None:
@@ -676,6 +933,15 @@ def _shape_arrays(shape, scale, smooth=False, seal=True, torus_clip=True):
                         d = nn[idx - 1]
                         lnorms.append((d.X(), d.Y(), d.Z()))
         exp.Next()
+    if sphere_clips:
+        for sclip in sphere_clips:
+            if sclip is None:
+                continue
+            pv, pf, pn = sclip.patch(scale, exposure_shape)
+            base = len(verts)
+            verts.extend(pv)
+            faces.extend([(a + base, b + base, c + base) for a, b, c in pf])
+            lnorms.extend(pn)
     if not faces:
         return None
     stats["boundary_edges_before_seal"] = boundary_stats(faces)[0]
