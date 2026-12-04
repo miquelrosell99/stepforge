@@ -198,9 +198,15 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
             ax = tor.Axis()
             loc = ax.Location()
             d = ax.Direction()
+            # the U origin (X direction) is part of the identity: two
+            # half-ring faces of the same fillet share axis, radii AND
+            # numeric UV bounds but differ in frame X — deduping them
+            # deletes half the ring (dep0c0039 small fillet, 2026-12-04)
+            xd = tor.Position().XDirection()
             u0, u1, v0, v1 = BRepTools.UVBounds_s(f)
             tori.append((i, (round(tor.MajorRadius(), 3), round(tor.MinorRadius(), 3),
                              round(d.X(), 3), round(d.Y(), 3), round(d.Z(), 3),
+                             round(xd.X(), 3), round(xd.Y(), 3), round(xd.Z(), 3),
                              round(loc.X(), 2), round(loc.Y(), 2), round(loc.Z(), 2)),
                          (u0, u1, v0, v1)))
     seen_t = {}
