@@ -83,6 +83,10 @@ class IMPORT_OT_stepforge(bpy.types.Operator, ImportHelper):
         name="Custom rules", subtype="FILE_PATH",
         description="JSON ruleset: {\"rules\": [{\"field\": \"name|color\", \"pattern\": ..., \"material\": preset|\"color\"}]}")
     smooth: BoolProperty(name="Smooth shading", default=False)
+    seal: BoolProperty(
+        name="Seal meshes (watertight)", default=True,
+        description="Weld clip sliver rings and drop duplicate triangles so "
+                    "meshes come out watertight (booleans, print, simulation)")
     source_program: EnumProperty(
         name="Source Program", default="AUTO",
         items=[("AUTO", "Auto-detect", "Read the originating CAD from the STEP header"),
@@ -127,6 +131,7 @@ class IMPORT_OT_stepforge(bpy.types.Operator, ImportHelper):
         if self.ruleset == "custom":
             col.prop(self, "custom_rules_path")
         col.prop(self, "smooth")
+        col.prop(self, "seal")
         col.prop(self, "source_program")
         col.prop(self, "heal")
         if gmi.workspace():
@@ -151,6 +156,7 @@ class IMPORT_OT_stepforge(bpy.types.Operator, ImportHelper):
             "share_instances": self.share_instances,
             "scale": self.scale,
             "smooth": self.smooth,
+            "seal": self.seal,
             "source_program": self.source_program,
             "clean_threads": self.clean_threads,
             "heal": self.heal,

@@ -42,9 +42,11 @@ matches the CAD model.
   duplicated thread cylinders and redundant torus faces are detected and
   dropped (coverage-verified, so complementary fillet halves survive);
   full-torus round edges are clipped to their exposed quarter.
-- **Watertightness metrics** on every mesh (`stepforge/boundary_edges`,
-  `stepforge/nonmanifold_edges`) and an optional printable mode that
-  welds the clip sliver rings for print/simulation output.
+- **Watertightness by default** — every mesh is sealed (clip sliver rings
+  welded, boundary verts only) so it is ready for booleans, 3D print and
+  simulation; per-mesh metrics (`stepforge/boundary_edges`,
+  `stepforge/nonmanifold_edges`) and a library-wide sealing pass
+  (`prop_seal.py`) that upgrades existing files in place.
 - **Re-import from Source** — rebuild an import after the CAD file
   changed, in place.
 - **Viewport drag-and-drop** of STEP files.

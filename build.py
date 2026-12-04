@@ -552,7 +552,7 @@ def _weld_boundary(verts, faces, lnorms, tol):
     return new_verts, out_faces, out_norms, welded
 
 
-def _shape_arrays(shape, scale, smooth=False, printable=False, torus_clip=True):
+def _shape_arrays(shape, scale, smooth=False, seal=True, torus_clip=True):
     """Tessellation -> (verts, faces, lnorms, stats, content signature) in
     metres, or None when the shape has no usable faces.
 
@@ -626,12 +626,16 @@ def _shape_arrays(shape, scale, smooth=False, printable=False, torus_clip=True):
         exp.Next()
     if not faces:
         return None
-    if printable:
-        # sliver-ring weld for watertight-ish output (3D print / sim);
-        # 30 µm default: clip slivers are ~5 µm, thread pitch is 1000x that
+    stats["boundary_edges_before_seal"] = boundary_stats(faces)[0]
+    if seal:
+        # hermetic by default (booleans / print / sim): weld the torus-clip
+        # sliver rings (30 µm, boundary verts only — closed meshes are
+        # untouched). Coincident triangle sandwiches in the overlap zones
+        # are LEFT in place: they are manifold-closed, and removing one
+        # side would re-open the boundary.
         verts, faces, lnorms, welded = _weld_boundary(
             verts, faces, lnorms, tol=0.03 * scale)
-        stats["printable_welded_verts"] = welded
+        stats["sealed_verts"] = welded
     stats["boundary_edges"], stats["nonmanifold_edges"] = boundary_stats(faces)
     return verts, faces, lnorms, stats, h.hexdigest()
 
@@ -671,20 +675,22 @@ def _apply_smooth_shading(mesh, faces, lnorms):
     mesh.normals_split_custom_set(clean)
 
 
-def _set_mesh_stats(mesh, stats, printable):
+def _set_mesh_stats(mesh, stats, seal):
     mesh["stepforge/cad_normal_faces"] = stats["cad_normal_faces"]
     mesh["stepforge/avg_normal_faces"] = stats["avg_normal_faces"]
     mesh["stepforge/degenerate_faces"] = stats["degenerate_faces"]
     mesh["stepforge/boundary_edges"] = stats["boundary_edges"]
     mesh["stepforge/nonmanifold_edges"] = stats["nonmanifold_edges"]
-    if printable:
-        mesh["stepforge/printable_welded_verts"] = stats["printable_welded_verts"]
+    mesh["stepforge/boundary_edges_before_seal"] = \
+        stats["boundary_edges_before_seal"]
+    if seal:
+        mesh["stepforge/sealed_verts"] = stats["sealed_verts"]
 
 
-def _mesh_from_shape(name, shape, scale, smooth=False, printable=False,
+def _mesh_from_shape(name, shape, scale, smooth=False, seal=True,
                      torus_clip=True):
     """Tessellation -> (mesh, content signature) in metres, or (None, None)."""
-    arrays = _shape_arrays(shape, scale, smooth, printable, torus_clip)
+    arrays = _shape_arrays(shape, scale, smooth, seal, torus_clip)
     if arrays is None:
         return None, None
     verts, faces, lnorms, stats, sig = arrays
@@ -692,7 +698,7 @@ def _mesh_from_shape(name, shape, scale, smooth=False, printable=False,
     mesh.from_pydata(verts, [], faces)
     if smooth and lnorms and len(lnorms) == len(faces) * 3:
         _apply_smooth_shading(mesh, faces, lnorms)
-    _set_mesh_stats(mesh, stats, printable)
+    _set_mesh_stats(mesh, stats, seal)
     mesh.update()
     return mesh, sig
 
@@ -770,7 +776,7 @@ def remesh_in_place(root, linear=None, angular=None):
     BRepMesh_IncrementalMesh(compound, linear, False, angular, True)
     scale = doc.scale_m() * float(merged.get("scale", 1.0))
     torus_clip = program == "CREO"
-    printable = bool(merged.get("printable", False))
+    seal = bool(merged.get("seal", merged.get("printable", True)))
     smooth = bool(merged.get("smooth", False))
 
     by_name = {}
@@ -801,7 +807,7 @@ def remesh_in_place(root, linear=None, angular=None):
             continue
         done.add(me.name)
         stats["tris_before"] += len(me.polygons)
-        arrays = _shape_arrays(cands[0].shape, scale, smooth, printable,
+        arrays = _shape_arrays(cands[0].shape, scale, smooth, seal,
                                torus_clip)
         if arrays is None:
             stats["skipped"] += 1
@@ -815,7 +821,7 @@ def remesh_in_place(root, linear=None, angular=None):
                 me.materials.append(m)
         if smooth and lnorms and len(lnorms) == len(faces) * 3:
             _apply_smooth_shading(me, faces, lnorms)
-        _set_mesh_stats(me, mstats, printable)
+        _set_mesh_stats(me, mstats, seal)
         me.update()
         stats["meshes"] += 1
         stats["tris_after"] += len(me.polygons)
@@ -824,6 +830,48 @@ def remesh_in_place(root, linear=None, angular=None):
         stats["meshes"], stats["tris_before"], stats["tris_after"],
         linear, angular)
     return stats
+
+
+def seal_mesh_in_place(me, tol=3e-5):
+    """Seal an EXISTING mesh datablock (weld boundary sliver rings) without
+    touching anything else in the file — materials, rigs, transforms and
+    custom split normals survive. This is the library-wide hermetic pass
+    (prop_seal.py), NOT a rebuild.
+
+    Returns (boundary_before, boundary_after, nonmanifold_after, welded, 0),
+    or None when skipped (non-triangle faces, shape keys, no custom
+    normals, or no open boundary to weld)."""
+    if me.shape_keys:
+        return None
+    faces = [tuple(p.vertices) for p in me.polygons]
+    if any(len(f) != 3 for f in faces):
+        return None
+    boundary_before, nonman_before = boundary_stats(faces)
+    if boundary_before == 0:
+        return None
+    if not me.has_custom_normals:
+        return None
+    verts = [tuple(v.co) for v in me.vertices]
+    corner = me.corner_normals
+    lnorms = []
+    for p in me.polygons:
+        for li in range(p.loop_start, p.loop_start + p.loop_total):
+            n = corner[li].vector
+            lnorms.append((n.x, n.y, n.z))
+    verts, faces, lnorms, welded = _weld_boundary(verts, faces, lnorms, tol)
+    boundary_after, nonman_after = boundary_stats(faces)
+    slots = list(me.materials)
+    me.clear_geometry()
+    me.from_pydata(verts, [], faces)
+    if slots and len(me.materials) == 0:
+        for m in slots:
+            me.materials.append(m)
+    _apply_smooth_shading(me, faces, lnorms)
+    me["stepforge/sealed_verts"] = welded
+    me["stepforge/boundary_edges"] = boundary_after
+    me["stepforge/nonmanifold_edges"] = nonman_after
+    me.update()
+    return boundary_before, boundary_after, nonman_after, welded, 0
 
 
 def default_options():
@@ -839,7 +887,7 @@ def default_options():
         "smooth": False,
         "clean_threads": True,
         "heal": False,
-        "printable": False,            # weld clip sliver rings (print/sim)
+        "seal": True,                  # hermetic meshes (booleans/print/sim)
         "source_program": "AUTO",      # AUTO | CREO | GENERIC
         "root_prefix": "",
         "gmi_register": True,
@@ -881,15 +929,14 @@ def build(doc, options, parent_collection=None, root_collection=None):
     mesh_cache = {}  # content signature -> mesh (share_instances=True)
 
     def mesh_for(proto):
+        seal = options.get("seal", options.get("printable", True))
         if not options.get("share_instances", True):
             return _mesh_from_shape(sanitize(proto.name), proto.shape, scale,
                                     options.get("smooth", False),
-                                    options.get("printable", False),
-                                    torus_clip)[0]
+                                    seal, torus_clip)[0]
         mesh, sig = _mesh_from_shape(sanitize(proto.name), proto.shape, scale,
                                      options.get("smooth", False),
-                                     options.get("printable", False),
-                                     torus_clip)
+                                     seal, torus_clip)
         if mesh is None:
             return None
         shared = mesh_cache.get(sig)
