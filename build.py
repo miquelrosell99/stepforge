@@ -435,7 +435,124 @@ def tri_in_v_span(face, tri, t_idx, span):
     return d <= span[1]
 
 
-def _mesh_from_shape(name, shape, scale, smooth=False):
+def heal_shape(shape, unify=False):
+    """ShapeFix pass (tolerances, same-parameter, wireframe/orientation).
+
+    unify=True additionally runs ShapeUpgrade_UnifySameDomain, merging faces
+    that lie on the same surface. WARNING for Creo files: it collapses the
+    interlocking torus pairs (and possibly cosmetic-thread cylinders onto the
+    shank surface) into single faces — validate per part before enabling.
+    """
+    from OCP.ShapeFix import ShapeFix_Shape
+    fix = ShapeFix_Shape(shape)
+    fix.Perform()
+    out = fix.Shape()
+    if unify:
+        from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+        up = ShapeUpgrade_UnifySameDomain(out, True, True, False)
+        up.Build()
+        out = up.Shape()
+    return out
+
+
+def boundary_stats(faces):
+    """(boundary_edges, nonmanifold_edges) of a triangle/quad face list —
+    edges used by exactly 1 / more than 2 faces. The watertightness metric
+    recorded in rebuild manifests (operator judges; nothing gates on it)."""
+    use = {}
+    for f in faces:
+        n = len(f)
+        for k in range(n):
+            ek = (f[k], f[(k + 1) % n])
+            if ek[0] > ek[1]:
+                ek = (ek[1], ek[0])
+            use[ek] = use.get(ek, 0) + 1
+    boundary = sum(1 for c in use.values() if c == 1)
+    nonmanifold = sum(1 for c in use.values() if c > 2)
+    return boundary, nonmanifold
+
+
+def _weld_boundary(verts, faces, lnorms, tol):
+    """Merge boundary vertices closer than tol (model units — metres here).
+    Targets the sliver rings the torus clip leaves between adjacent patches
+    (band ends ~5 µm from the wall/top rings). Interior vertices are never
+    touched, so fine detail (thread ridges) is safe. Faces collapsing to
+    <3 distinct vertices are dropped (lnorms filtered in parallel).
+
+    Returns (verts, faces, lnorms, welded_count)."""
+    use = {}
+    for f in faces:
+        for k in range(3):
+            ek = (f[k], f[(k + 1) % 3])
+            if ek[0] > ek[1]:
+                ek = (ek[1], ek[0])
+            use[ek] = use.get(ek, 0) + 1
+    bverts = {v for ek, c in use.items() if c == 1 for v in ek}
+    if not bverts:
+        return verts, faces, lnorms, 0
+    # union-find over boundary verts within tol (grid + 27-neighbourhood)
+    parent = {v: v for v in bverts}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    grid = {}
+    for v in bverts:
+        p = verts[v]
+        cell = (int(p[0] / tol), int(p[1] / tol), int(p[2] / tol))
+        grid.setdefault(cell, []).append(v)
+    for (cx, cy, cz), members in grid.items():
+        near = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    near.extend(grid.get((cx + dx, cy + dy, cz + dz), ()))
+        for a in members:
+            pa = verts[a]
+            for b in near:
+                if b <= a:
+                    continue
+                pb = verts[b]
+                d2 = ((pa[0] - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2 +
+                      (pa[2] - pb[2]) ** 2)
+                if d2 <= tol * tol:
+                    ra, rb = find(a), find(b)
+                    if ra != rb:
+                        parent[ra] = rb
+    groups = {}
+    for v in bverts:
+        groups.setdefault(find(v), []).append(v)
+    remap = {}
+    welded = 0
+    new_verts = list(verts)
+    for root_v, members in groups.items():
+        if len(members) < 2:
+            continue
+        welded += len(members) - 1
+        mx = sum(verts[v][0] for v in members) / len(members)
+        my = sum(verts[v][1] for v in members) / len(members)
+        mz = sum(verts[v][2] for v in members) / len(members)
+        keep = min(members)
+        new_verts[keep] = (mx, my, mz)
+        for v in members:
+            remap[v] = keep
+    if not remap:
+        return verts, faces, lnorms, 0
+    out_faces, out_norms = [], []
+    for fi, f in enumerate(faces):
+        nf = tuple(remap.get(v, v) for v in f)
+        if len(set(nf)) < 3:
+            continue
+        out_faces.append(nf)
+        if lnorms:
+            out_norms.extend(lnorms[fi * 3:fi * 3 + 3])
+    return new_verts, out_faces, out_norms, welded
+
+
+def _mesh_from_shape(name, shape, scale, smooth=False, printable=False):
     """Tessellation -> (mesh, content signature) in metres, or (None, None).
 
     The signature hashes the tessellated content in the prototype's local
@@ -506,6 +623,13 @@ def _mesh_from_shape(name, shape, scale, smooth=False):
         exp.Next()
     if not faces:
         return None, None
+    if printable:
+        # sliver-ring weld for watertight-ish output (3D print / sim);
+        # 30 µm default: clip slivers are ~5 µm, thread pitch is 1000x that
+        verts, faces, lnorms, welded = _weld_boundary(
+            verts, faces, lnorms, tol=0.03 * scale)
+        stats["printable_welded_verts"] = welded
+    stats["boundary_edges"], stats["nonmanifold_edges"] = boundary_stats(faces)
     mesh = bpy.data.meshes.new(name)
     mesh.from_pydata(verts, [], faces)
     if smooth and lnorms and len(lnorms) == len(faces) * 3:
@@ -544,6 +668,10 @@ def _mesh_from_shape(name, shape, scale, smooth=False):
     mesh["stepforge/cad_normal_faces"] = stats["cad_normal_faces"]
     mesh["stepforge/avg_normal_faces"] = stats["avg_normal_faces"]
     mesh["stepforge/degenerate_faces"] = stats["degenerate_faces"]
+    mesh["stepforge/boundary_edges"] = stats["boundary_edges"]
+    mesh["stepforge/nonmanifold_edges"] = stats["nonmanifold_edges"]
+    if printable:
+        mesh["stepforge/printable_welded_verts"] = stats["printable_welded_verts"]
     mesh.update()
     return mesh, h.hexdigest()
 
@@ -561,6 +689,7 @@ def default_options():
         "smooth": False,
         "clean_threads": True,
         "heal": False,
+        "printable": False,            # weld clip sliver rings (print/sim)
         "root_prefix": "",
         "gmi_register": True,
     }
@@ -601,9 +730,11 @@ def build(doc, options, parent_collection=None, root_collection=None):
     def mesh_for(proto):
         if not options.get("share_instances", True):
             return _mesh_from_shape(sanitize(proto.name), proto.shape, scale,
-                                    options.get("smooth", False))[0]
+                                    options.get("smooth", False),
+                                    options.get("printable", False))[0]
         mesh, sig = _mesh_from_shape(sanitize(proto.name), proto.shape, scale,
-                                     options.get("smooth", False))
+                                     options.get("smooth", False),
+                                     options.get("printable", False))
         if mesh is None:
             return None
         shared = mesh_cache.get(sig)

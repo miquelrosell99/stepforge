@@ -32,6 +32,13 @@ matches the CAD model.
   rulesets supported.
 - **Quality presets** (Draft → Extra fine), batch import.
 - **Geometry healing** (ShapeFix) for dirty CAD.
+- **Creo cosmetic-geometry cleanup** — floating cosmetic-thread tubes,
+  duplicated thread cylinders and redundant torus faces are detected and
+  dropped (coverage-verified, so complementary fillet halves survive);
+  full-torus round edges are clipped to their exposed quarter.
+- **Watertightness metrics** on every mesh (`stepforge/boundary_edges`,
+  `stepforge/nonmanifold_edges`) and an optional printable mode that
+  welds the clip sliver rings for print/simulation output.
 - **Re-import from Source** — rebuild an import after the CAD file
   changed, in place.
 - **Viewport drag-and-drop** of STEP files.
