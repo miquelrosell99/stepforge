@@ -323,16 +323,20 @@ def full_torus_exposed_span(face, shape):
     inter.Load(shape, 1e-7)
 
     def quarter_exposed(vdeg):
+        # probe well past the fillet: a buried quarter's normal eventually
+        # meets the part (bore, socket, far wall); 2r was too short and
+        # misclassified a buried quarter next to a cavity (det0c0079 head,
+        # 2026-12-04)
         open_rays = 0
         for k in range(8):
             u = u0 + (u1 - u0) * (k + 0.5) / 8.0
             (px, py, pz), (nx, ny, nz) = pt_nrm(u, vdeg)
             p0 = gp_Pnt(px + nx * 1e-4, py + ny * 1e-4, pz + nz * 1e-4)
             ray = gp_Lin(p0, gp_Dir(nx, ny, nz))
-            inter.Perform(ray, 1e-3, 2.0 * r)
+            inter.Perform(ray, 1e-3, 6.0 * r)
             if inter.NbPnt() == 0:
                 open_rays += 1
-        return open_rays >= 5
+        return open_rays >= 6
 
     for q in (45.0, 135.0, 225.0, 315.0):
         if quarter_exposed(q):
