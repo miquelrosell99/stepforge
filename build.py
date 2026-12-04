@@ -552,12 +552,15 @@ def _weld_boundary(verts, faces, lnorms, tol):
     return new_verts, out_faces, out_norms, welded
 
 
-def _mesh_from_shape(name, shape, scale, smooth=False, printable=False):
-    """Tessellation -> (mesh, content signature) in metres, or (None, None).
+def _shape_arrays(shape, scale, smooth=False, printable=False, torus_clip=True):
+    """Tessellation -> (verts, faces, lnorms, stats, content signature) in
+    metres, or None when the shape has no usable faces.
 
     The signature hashes the tessellated content in the prototype's local
     space, so exploded exports (every instance its own product definition)
-    still share one mesh datablock.
+    still share one mesh datablock. torus_clip=False (Generic source
+    program) keeps full-V torus faces whole — correct on non-Creo files,
+    where a full torus is real geometry (o-rings), not a Creo round quirk.
     """
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopAbs import TopAbs_FACE
@@ -596,7 +599,7 @@ def _mesh_from_shape(name, shape, scale, smooth=False, printable=False):
                 if d is not None:
                     d = d.Transformed(trsf)  # rotate with the face location
                 nn.append(d)
-            vspan = full_torus_exposed_span(face, shape)
+            vspan = full_torus_exposed_span(face, shape) if torus_clip else None
             for i in range(1, tri.NbTriangles() + 1):
                 if vspan is not None and tri.HasUVNodes() and \
                         not tri_in_v_span(face, tri, i, vspan):
@@ -622,7 +625,7 @@ def _mesh_from_shape(name, shape, scale, smooth=False, printable=False):
                         lnorms.append((d.X(), d.Y(), d.Z()))
         exp.Next()
     if not faces:
-        return None, None
+        return None
     if printable:
         # sliver-ring weld for watertight-ish output (3D print / sim);
         # 30 µm default: clip slivers are ~5 µm, thread pitch is 1000x that
@@ -630,41 +633,45 @@ def _mesh_from_shape(name, shape, scale, smooth=False, printable=False):
             verts, faces, lnorms, tol=0.03 * scale)
         stats["printable_welded_verts"] = welded
     stats["boundary_edges"], stats["nonmanifold_edges"] = boundary_stats(faces)
-    mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata(verts, [], faces)
-    if smooth and lnorms and len(lnorms) == len(faces) * 3:
-        # smooth shading WITH CAD split normals: curved surfaces shade like
-        # the CAD model, hard edges stay crisp.
-        # 1) geometry orientation: recalc_face_normals makes winding
-        #    consistent and outward (OCCT STEP orientation is unreliable).
-        #    Loop normals are re-matched by vertex index afterwards.
-        # 2) shading normals: CAD normal per corner, sign-matched to the
-        #    outward polygon normal; zero/NaN -> polygon normal.
-        import bmesh
-        import math as _math
-        vmap = [{faces[fi][k]: lnorms[fi * 3 + k] for k in range(3)}
-                for fi in range(len(faces))]
-        bm = bmesh.new()
-        bm.from_mesh(mesh)
-        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-        bm.to_mesh(mesh)
-        bm.free()
-        mesh.update()
-        clean = []
-        for p in mesh.polygons:
-            pn = p.normal
-            for li in range(p.loop_start, p.loop_start + p.loop_total):
-                vid = mesh.loops[li].vertex_index
-                n = vmap[p.index][vid]
-                bad = n is None or not all(_math.isfinite(c) for c in n) or \
-                    (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) < 1e-12
-                if bad:
-                    n = tuple(pn)
-                elif (n[0] * pn.x + n[1] * pn.y + n[2] * pn.z) < 0:
-                    n = (-n[0], -n[1], -n[2])
-                clean.append(n)
-        mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
-        mesh.normals_split_custom_set(clean)
+    return verts, faces, lnorms, stats, h.hexdigest()
+
+
+def _apply_smooth_shading(mesh, faces, lnorms):
+    """Smooth shading WITH CAD split normals: curved surfaces shade like
+    the CAD model, hard edges stay crisp.
+    1) geometry orientation: recalc_face_normals makes winding
+       consistent and outward (OCCT STEP orientation is unreliable).
+       Loop normals are re-matched by vertex index afterwards.
+    2) shading normals: CAD normal per corner, sign-matched to the
+       outward polygon normal; zero/NaN -> polygon normal."""
+    import bmesh
+    import math as _math
+    vmap = [{faces[fi][k]: lnorms[fi * 3 + k] for k in range(3)}
+            for fi in range(len(faces))]
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.update()
+    clean = []
+    for p in mesh.polygons:
+        pn = p.normal
+        for li in range(p.loop_start, p.loop_start + p.loop_total):
+            vid = mesh.loops[li].vertex_index
+            n = vmap[p.index][vid]
+            bad = n is None or not all(_math.isfinite(c) for c in n) or \
+                (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) < 1e-12
+            if bad:
+                n = tuple(pn)
+            elif (n[0] * pn.x + n[1] * pn.y + n[2] * pn.z) < 0:
+                n = (-n[0], -n[1], -n[2])
+            clean.append(n)
+    mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+    mesh.normals_split_custom_set(clean)
+
+
+def _set_mesh_stats(mesh, stats, printable):
     mesh["stepforge/cad_normal_faces"] = stats["cad_normal_faces"]
     mesh["stepforge/avg_normal_faces"] = stats["avg_normal_faces"]
     mesh["stepforge/degenerate_faces"] = stats["degenerate_faces"]
@@ -672,8 +679,151 @@ def _mesh_from_shape(name, shape, scale, smooth=False, printable=False):
     mesh["stepforge/nonmanifold_edges"] = stats["nonmanifold_edges"]
     if printable:
         mesh["stepforge/printable_welded_verts"] = stats["printable_welded_verts"]
+
+
+def _mesh_from_shape(name, shape, scale, smooth=False, printable=False,
+                     torus_clip=True):
+    """Tessellation -> (mesh, content signature) in metres, or (None, None)."""
+    arrays = _shape_arrays(shape, scale, smooth, printable, torus_clip)
+    if arrays is None:
+        return None, None
+    verts, faces, lnorms, stats, sig = arrays
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    if smooth and lnorms and len(lnorms) == len(faces) * 3:
+        _apply_smooth_shading(mesh, faces, lnorms)
+    _set_mesh_stats(mesh, stats, printable)
     mesh.update()
-    return mesh, h.hexdigest()
+    return mesh, sig
+
+
+def detect_source_program(path):
+    """Originating CAD program from the STEP header (FILE_NAME's
+    originating-system fields). CREO for PTC Creo / Pro/ENGINEER exports,
+    GENERIC otherwise."""
+    try:
+        with open(path, "r", errors="ignore") as fh:
+            head = fh.read(8192).upper()
+    except OSError:
+        return "GENERIC"
+    if "CREO" in head or "PTC" in head or "PRO/ENGINEER" in head or "PROE" in head:
+        return "CREO"
+    return "GENERIC"
+
+
+def resolve_source_program(options, path):
+    """Effective source program for an import: the explicit option, or the
+    detected one when set to AUTO. Creo-specific fixes (cosmetic-thread
+    cleanup, full-torus round clipping) only run under CREO."""
+    prog = (options.get("source_program") or "AUTO").upper()
+    if prog == "AUTO":
+        return detect_source_program(path)
+    return prog if prog in ("CREO", "GENERIC") else "GENERIC"
+
+
+def heal_doc(doc, unify=False):
+    """ShapeFix (+ optional UnifySameDomain) over every prototype."""
+    for proto in doc.protos.values():
+        proto.shape = heal_shape(proto.shape, unify=unify)
+
+
+def remesh_in_place(root, linear=None, angular=None):
+    """Re-tessellate an existing import at a new quality WITHOUT replacing
+    objects: each unique mesh datablock is rebuilt in place from its
+    prototype, so object identity, transforms, parenting, material slots
+    and custom properties survive (the BlenderSTEP-style non-destructive
+    re-mesh, sourced from the recorded STEP provenance).
+
+    Returns a stats dict; raises RuntimeError when the source is gone."""
+    import datetime
+    import json
+    import os
+    from .xcaf import StepDoc
+    src = root.get(SOURCE_PROP)
+    if not src or not os.path.isfile(src):
+        raise RuntimeError("Source STEP missing: %s" % src)
+    try:
+        options = json.loads(root.get(OPTIONS_PROP) or "{}")
+    except ValueError:
+        options = {}
+    merged = default_options()
+    merged.update(options)
+    if linear is None:
+        linear = float(merged.get("linear", 0.05))
+    if angular is None:
+        angular = float(merged.get("angular", 0.20))
+    doc = StepDoc(src)
+    program = resolve_source_program(merged, src)
+    if merged.get("heal"):
+        heal_doc(doc)
+    if merged.get("clean_threads", True) and program == "CREO":
+        tol = 0.00002 / doc.scale_m() if doc.scale_m() else 0.02
+        for proto in doc.protos.values():
+            proto.shape, _n = remove_cosmetic_thread_faces(proto.shape, tol=tol)
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopoDS import TopoDS_Compound
+    compound = TopoDS_Compound()
+    BRep_Builder().MakeCompound(compound)
+    for proto in doc.protos.values():
+        BRep_Builder().Add(compound, proto.shape)
+    BRepMesh_IncrementalMesh(compound, linear, False, angular, True)
+    scale = doc.scale_m() * float(merged.get("scale", 1.0))
+    torus_clip = program == "CREO"
+    printable = bool(merged.get("printable", False))
+    smooth = bool(merged.get("smooth", False))
+
+    by_name = {}
+    for proto in doc.protos.values():
+        by_name.setdefault(proto.name, []).append(proto)
+
+    def all_objects(coll):
+        for ob in coll.objects:
+            yield ob
+        for ch in coll.children:
+            for ob in all_objects(ch):
+                yield ob
+
+    stats = {"objects": 0, "meshes": 0, "skipped": 0,
+             "tris_before": 0, "tris_after": 0}
+    done = set()
+    for obj in all_objects(root):
+        if obj.type != "MESH":
+            continue
+        pname = obj.get("stepforge/proto")
+        cands = by_name.get(pname) if pname else None
+        if not cands or len(cands) > 1:
+            stats["skipped"] += 1
+            continue
+        me = obj.data
+        stats["objects"] += 1
+        if me.name in done:
+            continue
+        done.add(me.name)
+        stats["tris_before"] += len(me.polygons)
+        arrays = _shape_arrays(cands[0].shape, scale, smooth, printable,
+                               torus_clip)
+        if arrays is None:
+            stats["skipped"] += 1
+            continue
+        verts, faces, lnorms, mstats, _sig = arrays
+        slots = list(me.materials)  # data-level slots; object-level survive
+        me.clear_geometry()
+        me.from_pydata(verts, [], faces)
+        if slots and len(me.materials) == 0:
+            for m in slots:
+                me.materials.append(m)
+        if smooth and lnorms and len(lnorms) == len(faces) * 3:
+            _apply_smooth_shading(me, faces, lnorms)
+        _set_mesh_stats(me, mstats, printable)
+        me.update()
+        stats["meshes"] += 1
+        stats["tris_after"] += len(me.polygons)
+    root["stepforge/remeshed"] = datetime.datetime.now().isoformat(timespec="seconds")
+    root["stepforge/stats"] = "re-meshed %d mesh(es), %d -> %d tri(s) @ %.3f/%.2f" % (
+        stats["meshes"], stats["tris_before"], stats["tris_after"],
+        linear, angular)
+    return stats
 
 
 def default_options():
@@ -690,6 +840,7 @@ def default_options():
         "clean_threads": True,
         "heal": False,
         "printable": False,            # weld clip sliver rings (print/sim)
+        "source_program": "AUTO",      # AUTO | CREO | GENERIC
         "root_prefix": "",
         "gmi_register": True,
     }
@@ -713,6 +864,8 @@ def build(doc, options, parent_collection=None, root_collection=None):
     res = BuildResult()
     t0 = time.time()
     scale = doc.scale_m() * float(options.get("scale", 1.0))
+    program = resolve_source_program(options, doc.path)
+    torus_clip = program == "CREO"
     scene = bpy.context.scene
 
     if root_collection is not None:
@@ -731,10 +884,12 @@ def build(doc, options, parent_collection=None, root_collection=None):
         if not options.get("share_instances", True):
             return _mesh_from_shape(sanitize(proto.name), proto.shape, scale,
                                     options.get("smooth", False),
-                                    options.get("printable", False))[0]
+                                    options.get("printable", False),
+                                    torus_clip)[0]
         mesh, sig = _mesh_from_shape(sanitize(proto.name), proto.shape, scale,
                                      options.get("smooth", False),
-                                     options.get("printable", False))
+                                     options.get("printable", False),
+                                     torus_clip)
         if mesh is None:
             return None
         shared = mesh_cache.get(sig)
@@ -798,6 +953,7 @@ def build(doc, options, parent_collection=None, root_collection=None):
     root["stepforge/unit"] = doc.unit
     root["stepforge/importer"] = "STEPforge"
     root["stepforge/version"] = _version_string()
+    root["stepforge/source_program"] = program
     root["stepforge/date"] = datetime.datetime.now().isoformat(timespec="seconds")
     root["stepforge/stats"] = "%d instance(s), %d unique mesh(es), %d tri(s), %s" % (
         res.stats["built"], res.stats["unique_meshes"], res.stats["tris"], doc.unit)

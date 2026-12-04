@@ -13,7 +13,7 @@ from bpy.props import BoolProperty, EnumProperty, StringProperty
 bl_info = {
     "name": "STEPforge — STEP Importer",
     "author": "RosellRamos — GMI Dental Implantology pipeline",
-    "version": (1, 4, 0),
+    "version": (1, 5, 0),
     "blender": (4, 2, 0),
     "location": "File > Import > STEP (.stp); Object > Re-import from Source STEP",
     "description": ("Assembly-tree STEP/IGES import with shared instance meshes, unit "
@@ -60,6 +60,8 @@ def _menu_import(self, context):
 
 def _menu_object(self, context):
     self.layout.separator()
+    self.layout.operator("object.stepforge_remesh",
+                         text="STEP: Re-mesh (Quality)…")
     self.layout.operator("object.stepforge_reimport",
                          text="STEP: Re-import from Source")
 

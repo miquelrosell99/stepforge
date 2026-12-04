@@ -83,10 +83,18 @@ class IMPORT_OT_stepforge(bpy.types.Operator, ImportHelper):
         name="Custom rules", subtype="FILE_PATH",
         description="JSON ruleset: {\"rules\": [{\"field\": \"name|color\", \"pattern\": ..., \"material\": preset|\"color\"}]}")
     smooth: BoolProperty(name="Smooth shading", default=False)
+    source_program: EnumProperty(
+        name="Source Program", default="AUTO",
+        items=[("AUTO", "Auto-detect", "Read the originating CAD from the STEP header"),
+               ("CREO", "PTC Creo", "Enable Creo-specific fixes (cosmetic threads, "
+                                    "full-torus round clipping)"),
+               ("GENERIC", "Generic", "No vendor-specific fixes — full tori are "
+                                      "kept whole (o-rings etc.)")])
     clean_threads: BoolProperty(
         name="Remove cosmetic threads", default=True,
         description="Drop PTC Creo cosmetic-thread shells (floating "
-                    "all-cylinder face groups) before tessellation")
+                    "all-cylinder face groups) before tessellation; "
+                    "only applies when the source program is Creo")
     heal: BoolProperty(
         name="Heal geometry", default=False,
         description="ShapeFix pass before tessellation (sews faces, fixes small errors; slower)")
@@ -119,6 +127,7 @@ class IMPORT_OT_stepforge(bpy.types.Operator, ImportHelper):
         if self.ruleset == "custom":
             col.prop(self, "custom_rules_path")
         col.prop(self, "smooth")
+        col.prop(self, "source_program")
         col.prop(self, "heal")
         if gmi.workspace():
             col = l.column(align=True)
@@ -142,6 +151,7 @@ class IMPORT_OT_stepforge(bpy.types.Operator, ImportHelper):
             "share_instances": self.share_instances,
             "scale": self.scale,
             "smooth": self.smooth,
+            "source_program": self.source_program,
             "clean_threads": self.clean_threads,
             "heal": self.heal,
             "root_prefix": self.root_prefix,
@@ -202,10 +212,11 @@ class IMPORT_OT_stepforge(bpy.types.Operator, ImportHelper):
 
         t0 = time.time()
         doc = StepDoc(path)
+        program = build.resolve_source_program(options, path)
         if options.get("heal"):
-            _heal(doc)
+            build.heal_doc(doc)
         linear, angular = options["linear"], options["angular"]
-        if options.get("clean_threads", True):
+        if options.get("clean_threads", True) and program == "CREO":
             _tol = 0.00002 / doc.scale_m() if doc.scale_m() else 0.02
             for proto in doc.protos.values():
                 proto.shape, _n = build.remove_cosmetic_thread_faces(
@@ -292,9 +303,10 @@ class OBJECT_OT_stepforge_reimport(bpy.types.Operator):
 
         try:
             doc = StepDoc(src)
+            program = build.resolve_source_program(merged, src)
             if merged.get("heal"):
-                _heal(doc)
-            if merged.get("clean_threads", True):
+                build.heal_doc(doc)
+            if merged.get("clean_threads", True) and program == "CREO":
                 _tol = 0.00002 / doc.scale_m() if doc.scale_m() else 0.02
                 for proto in doc.protos.values():
                     proto.shape, _n = build.remove_cosmetic_thread_faces(
@@ -325,12 +337,64 @@ class OBJECT_OT_stepforge_reimport(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class OBJECT_OT_stepforge_remesh(bpy.types.Operator):
+    bl_idname = "object.stepforge_remesh"
+    bl_label = "Re-mesh STEP (Quality)"
+    bl_description = ("Re-tessellate this STEPforge import at a new quality, "
+                      "in place — objects, transforms, materials and custom "
+                      "properties survive (non-destructive re-mesh)")
+    bl_options = {"REGISTER", "UNDO"}
+
+    quality: EnumProperty(
+        name="Quality", default="FINE",
+        items=[("DRAFT", "Draft", "Fast preview"),
+               ("MEDIUM", "Medium", ""),
+               ("FINE", "Fine", "Good default for lookdev"),
+               ("EXTRA", "Extra fine", "Near-indistinguishable from CAD"),
+               ("CUSTOM", "Custom", "Use the deflections below")])
+    linear_deflection: FloatProperty(
+        name="Linear (mm)", default=0.05, min=0.0001, soft_max=1.0)
+    angular_deflection: FloatProperty(
+        name="Angular (rad)", default=0.20, min=0.01, soft_max=1.5)
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None
+
+    def draw(self, context):
+        l = self.layout
+        l.prop(self, "quality")
+        if self.quality == "CUSTOM":
+            l.prop(self, "linear_deflection")
+            l.prop(self, "angular_deflection")
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        obj = context.active_object
+        root = build.find_root_collection(obj, context.scene)
+        if root is None:
+            self.report({"ERROR"},
+                        "Active object is not inside a STEPforge import.")
+            return {"CANCELLED"}
+        if self.quality == "CUSTOM":
+            linear, angular = self.linear_deflection, self.angular_deflection
+        else:
+            linear, angular = QUALITY_PRESETS[self.quality]
+        try:
+            stats = build.remesh_in_place(root, linear, angular)
+        except Exception as e:
+            self.report({"ERROR"}, "Re-mesh failed: %s" % e)
+            return {"CANCELLED"}
+        self.report({"INFO"}, "%s: %d mesh(es) re-meshed, %d -> %d tri(s)"
+                    % (root.name, stats["meshes"], stats["tris_before"],
+                       stats["tris_after"]))
+        return {"FINISHED"}
+
+
 def _heal(doc):
-    from OCP.ShapeFix import ShapeFix_Shape
-    for proto in doc.protos.values():
-        fix = ShapeFix_Shape(proto.shape)
-        fix.Perform()
-        proto.shape = fix.Shape()
+    build.heal_doc(doc)
 
 
 class STEPforgeFileHandler(bpy.types.FileHandler):
@@ -347,4 +411,4 @@ class STEPforgeFileHandler(bpy.types.FileHandler):
 
 
 classes = (IMPORT_OT_stepforge, OBJECT_OT_stepforge_reimport,
-           STEPforgeFileHandler)
+           OBJECT_OT_stepforge_remesh, STEPforgeFileHandler)

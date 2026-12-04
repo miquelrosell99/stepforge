@@ -31,6 +31,12 @@ matches the CAD model.
   CAD color; ships with default and GMI-product policies, custom JSON
   rulesets supported.
 - **Quality presets** (Draft → Extra fine), batch import.
+- **Source program selector** (Auto / PTC Creo / Generic) — vendor-specific
+  fixes (cosmetic-thread cleanup, full-torus round clipping) only run on
+  Creo files; Auto reads the originating CAD from the STEP header.
+- **Non-destructive re-mesh** — *Object → STEP: Re-mesh (Quality)* rebuilds
+  every mesh datablock in place at a new quality: objects, transforms,
+  materials and custom properties survive.
 - **Geometry healing** (ShapeFix) for dirty CAD.
 - **Creo cosmetic-geometry cleanup** — floating cosmetic-thread tubes,
   duplicated thread cylinders and redundant torus faces are detected and
