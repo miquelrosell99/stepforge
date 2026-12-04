@@ -416,6 +416,53 @@ def full_torus_exposed_span(face, shape):
     return 0.0, 47.0  # fallback: outer equator quarter
 
 
+def torus_snap_fn(face, span):
+    """Build a node-position snapper for a clipped full-V torus.
+
+    The exposed quarter's TRUE boundary is at span_mid ± 45° (span carries
+    a +2° margin). Kept triangles straddling the boundary leave a jagged
+    edge whose amplitude scales with tube radius — the 30 µm seal weld
+    cannot close it on large fillets (dep0c0039: ~50 µm gaps, 2026-12-04).
+    Snapping every kept node beyond ±45° onto the exact boundary circle
+    makes the band edge coincide with the adjacent wall/top rings:
+    point-set watertight regardless of tube radius, and the buried
+    sandwich overlaps disappear. Distortion is limited to the outermost
+    triangle row at the tangent. Returns f(u_rad, v_rad, pnt) -> gp_Pnt.
+    """
+    import math
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.gp import gp_Pnt
+    tor = BRepAdaptor_Surface(face, True).Torus()
+    R, r = tor.MajorRadius(), tor.MinorRadius()
+    ax3 = tor.Position()
+    L, X, Y, Z = ax3.Location(), ax3.XDirection(), ax3.YDirection(), ax3.Direction()
+    q_mid, _half = span
+    edge_lo = q_mid - 45.0
+    edge_hi = q_mid + 45.0
+
+    def circle_pt(u, vdeg):
+        v = math.radians(vdeg)
+        cu, su = math.cos(u), math.sin(u)
+        cv, sv = math.cos(v), math.sin(v)
+        rx = cu * X.X() + su * Y.X()
+        ry = cu * X.Y() + su * Y.Y()
+        rz = cu * X.Z() + su * Y.Z()
+        return gp_Pnt(L.X() + (R + r * cv) * rx + r * sv * Z.X(),
+                      L.Y() + (R + r * cv) * ry + r * sv * Z.Y(),
+                      L.Z() + (R + r * cv) * rz + r * sv * Z.Z())
+
+    def snap(u, v_rad, p):
+        v = math.degrees(v_rad) % 360.0
+        d = (v - q_mid + 180.0) % 360.0 - 180.0
+        if d > 45.0:
+            return circle_pt(u, edge_hi)
+        if d < -45.0:
+            return circle_pt(u, edge_lo)
+        return p
+
+    return snap
+
+
 def tri_in_v_span(face, tri, t_idx, span):
     """True if triangle t_idx (1-based) of the tessellation sits inside the
     exposed V quarter. span = (q_mid_deg, half_span_deg)."""
@@ -585,10 +632,16 @@ def _shape_arrays(shape, scale, smooth=False, seal=True, torus_clip=True):
                 stats["cad_normal_faces"] += 1
             elif fn:
                 stats["avg_normal_faces"] += 1
+            vspan = full_torus_exposed_span(face, shape) if torus_clip else None
+            snap = torus_snap_fn(face, vspan) \
+                if (vspan is not None and tri.HasUVNodes()) else None
             nodes = []
             nn = []
             for i in range(1, tri.NbNodes() + 1):
                 p = tri.Node(i).Transformed(trsf)
+                if snap is not None:
+                    uv = tri.UVNode(i)
+                    p = snap(uv.X(), uv.Y(), p)
                 key = (round(p.X(), 4), round(p.Y(), 4), round(p.Z(), 4))
                 h.update(repr(key).encode())
                 if key not in seen:
@@ -599,7 +652,6 @@ def _shape_arrays(shape, scale, smooth=False, seal=True, torus_clip=True):
                 if d is not None:
                     d = d.Transformed(trsf)  # rotate with the face location
                 nn.append(d)
-            vspan = full_torus_exposed_span(face, shape) if torus_clip else None
             for i in range(1, tri.NbTriangles() + 1):
                 if vspan is not None and tri.HasUVNodes() and \
                         not tri_in_v_span(face, tri, i, vspan):
