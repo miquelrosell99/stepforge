@@ -73,8 +73,56 @@ def _same_axis(k1, k2, tol=1e-3):
     return math.sqrt(cx * cx + cy * cy + cz * cz) < tol
 
 
+def _rendered_tri_cells(face, shape, cell=0.05):
+    """Grid cells (cell mm) of the 3D centroids of the triangles this face
+    would contribute to the render — i.e. after the full-torus exposed-
+    quarter clip. Used by detector 3 to tell true duplicates (identical
+    coverage) from complementary interlocking faces (disjoint coverage)."""
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRep import BRep_Tool
+    from OCP.TopLoc import TopLoc_Location
+    BRepMesh_IncrementalMesh(face, 0.05, False, 0.3, False)
+    loc = TopLoc_Location()
+    tri = BRep_Tool.Triangulation_s(face, loc)
+    if tri is None:
+        return set()
+    trsf = loc.Transformation()
+    span = full_torus_exposed_span(face, shape)
+    cells = set()
+    for t in range(1, tri.NbTriangles() + 1):
+        if span is not None and tri.HasUVNodes() and \
+                not tri_in_v_span(face, tri, t, span):
+            continue
+        try:
+            a, b, c = tri.Triangle(t).Get()
+        except TypeError:
+            tt = tri.Triangle(t)
+            a, b, c = tt.Get1(), tt.Get2(), tt.Get3()
+        cx = cy = cz = 0.0
+        for idx in (a, b, c):
+            p = tri.Node(idx).Transformed(trsf)
+            cx += p.X()
+            cy += p.Y()
+            cz += p.Z()
+        cells.add((round(cx / 3.0 / cell), round(cy / 3.0 / cell),
+                   round(cz / 3.0 / cell)))
+    return cells
+
+
+def _cell_near(cells, c):
+    """True if cell c or any 26-neighbour is present (tessellation of the
+    same region with a different node layout still lands within 1 cell)."""
+    x, y, z = c
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                if (x + dx, y + dy, z + dz) in cells:
+                    return True
+    return False
+
+
 def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
-    """Drop PTC Creo cosmetic-thread geometry. Two detectors:
+    """Drop PTC Creo cosmetic-thread geometry. Detectors:
 
     1) Detached shells: after sewing (BRepBuilderAPI_Sewing, `tol` in file
        units) the real body is one connected component; a cosmetic thread
@@ -85,6 +133,9 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
        appear as several coaxial, co-radial cylinder faces whose angular
        AND axial spans overlap (legit split cylinders tile, they do not
        overlap). Every member of an overlapping cluster is dropped.
+    3) Redundant tori: a torus face is dropped only when its rendered
+       (post-clip) triangle coverage is already fully covered by another
+       same-key torus — complementary interlocking faces survive.
 
     Returns (shape, removed_face_count).
     """
@@ -184,11 +235,16 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
             for a in cl:
                 drop.add(cyls[a][0])
 
-    # detector 3: duplicated tori (same surface, overlapping UV) — keep
-    # ONE copy (a torus can be the only carrier of a real round edge, so
-    # drop-all would open a hole; full-V copies get clipped at mesh time)
+    # detector 3: redundant tori. Key identity (radii, axis, frame X, centre)
+    # is NOT enough: Creo also exports COMPLEMENTARY interlocking torus faces
+    # — same surface, same frame, same UV bbox, but each carries the exposed
+    # fillet band over a DIFFERENT U range (det0c0076/det0c0079 head fillets:
+    # one face covers U 180-360, the other U 0-180; dropping either deletes
+    # half the visible ring, 2026-12-04). A torus face is dropped only when
+    # everything it would RENDER (post-clip triangle centroids) is already
+    # covered by another candidate — i.e. true z-fighting duplicates
+    # (dep0c0039 donut) collapse, complementary halves survive.
     from OCP.GeomAbs import GeomAbs_Torus
-    from OCP.BRepTools import BRepTools
     tori = []
     for i, f in enumerate(faces):
         if i in drop:
@@ -198,31 +254,47 @@ def remove_cosmetic_thread_faces(shape, tol=0.02, max_faces=12):
             ax = tor.Axis()
             loc = ax.Location()
             d = ax.Direction()
-            # the U origin (X direction) is part of the identity: two
-            # half-ring faces of the same fillet share axis, radii AND
-            # numeric UV bounds but differ in frame X — deduping them
-            # deletes half the ring (dep0c0039 small fillet, 2026-12-04)
             xd = tor.Position().XDirection()
-            u0, u1, v0, v1 = BRepTools.UVBounds_s(f)
-            tori.append((i, (round(tor.MajorRadius(), 3), round(tor.MinorRadius(), 3),
-                             round(d.X(), 3), round(d.Y(), 3), round(d.Z(), 3),
-                             round(xd.X(), 3), round(xd.Y(), 3), round(xd.Z(), 3),
-                             round(loc.X(), 2), round(loc.Y(), 2), round(loc.Z(), 2)),
-                         (u0, u1, v0, v1)))
-    seen_t = {}
-    for i, key, (u0, u1, v0, v1) in tori:
-        dup_of = None
-        for j, (k2, (a0, a1, b0, b1)) in seen_t.items():
-            if k2 == key and _overlap(u0, u1, a0, a1) and _overlap(v0, v1, b0, b1):
-                dup_of = j
-                break
-        if dup_of is None:
-            seen_t[i] = (key, (u0, u1, v0, v1))
-        else:
-            drop.add(i)
+            tori.append((i, f, (round(tor.MajorRadius(), 3), round(tor.MinorRadius(), 3),
+                                round(d.X(), 3), round(d.Y(), 3), round(d.Z(), 3),
+                                round(xd.X(), 3), round(xd.Y(), 3), round(xd.Z(), 3),
+                                round(loc.X(), 2), round(loc.Y(), 2), round(loc.Z(), 2))))
+    by_key = {}
+    for i, f, key in tori:
+        by_key.setdefault(key, []).append((i, f))
+    for key, group in by_key.items():
+        if len(group) < 2:
+            continue
+        kept = {i: _rendered_tri_cells(f, sewn) for i, f in group}
+        for i, f in group:
+            ki = kept[i]
+            if not ki:
+                continue
+            for j, f2 in group:
+                if j == i or j in drop:
+                    continue
+                kj = kept[j]
+                missing = sum(1 for c in ki if not _cell_near(kj, c))
+                if missing <= max(2, int(0.1 * len(ki))):
+                    drop.add(i)
+                    break
 
     if not drop:
         return sewn, 0
+    if os.environ.get("STEPFORGE_DEBUG"):
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
+        for i in sorted(drop):
+            box = Bnd_Box()
+            BRepBndLib.Add_s(faces[i], box)
+            try:
+                a, b = box.CornerMin(), box.CornerMax()
+                pos = "(%.2f,%.2f,%.2f)-(%.2f,%.2f,%.2f)" % (
+                    a.X(), a.Y(), a.Z(), b.X(), b.Y(), b.Z())
+            except Exception:
+                pos = "void"
+            print("STEPFORGE drop F%d type=%s %s" % (
+                i, BRepAdaptor_Surface(faces[i], True).GetType(), pos))
     out = TopoDS_Compound()
     BRep_Builder().MakeCompound(out)
     for i, f in enumerate(faces):
